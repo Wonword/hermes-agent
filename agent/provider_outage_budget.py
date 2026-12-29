@@ -6,7 +6,8 @@ This module keeps the outage's budget in the profile's store (``state_meta`` key
 ``provider_outage:<session_id>:<route digest>``, one JSON record), so it survives restarts and runs on the wall clock
 (time Hermes was not running counts):
 
-- ``first_outage_at``: when the first ladder cycle of this outage was charged; never rewritten.
+- ``first_outage_at``: when the first ladder cycle of this outage was charged; rewritten only when the
+  host clock is corrected backwards (below).
 - ``deadline_at``: ``first_outage_at`` + :data:`OUTAGE_DEADLINE_S` (1 hour). A cycle is charged only while
   ``now < deadline_at``; at or after it the record closes ``expired`` and the ladder stops.
 - ``remaining_attempts``: ``agent.auto_recovery_cycles`` at the first charge, decremented in the store BEFORE the
@@ -24,6 +25,11 @@ during the provider call), or when its deadline or attempts run out (``expired``
 given-up record keeps refusing until the route answers or one more budget window has passed since the give-up, so no
 boot loop can refill it. A gateway shutdown's interrupt is not a Stop: the record stays open for the step the next
 boot resumes. After the wait the record is read again, so a deadline reached during the wait refuses the retry.
+
+A record stamped while the host clock ran fast lies in the future once the clock is corrected. A charge, a give-up and
+the wait cap read it through :func:`_rebased`, which moves its newest stamp to now, so no deadline or refusal is more
+than one budget window away. A refusal saves the moved record: bounded in memory only, it would restart its window at
+every read. The re-read after the wait needs no move: a stamp still in the future is itself before the deadline.
 
 Writes are compare-and-set on the stored text (``StateMetaRepository.replace``); the first write of a key is an
 upsert (one owner runs a chat's turns). Every store failure degrades to the in-memory ladder: it never fails a turn.
@@ -148,7 +154,8 @@ class OutageCharge:
 
     def capped_wait(self, wait_s: float, now: Optional[float] = None) -> float:
         """``wait_s``, shortened so the retry it releases still lands before the deadline."""
-        left = self.record.deadline_at - (_now() if now is None else now) - _DEADLINE_MARGIN_S
+        now = _now() if now is None else now
+        left = _rebased(self.record, now).deadline_at - now - _DEADLINE_MARGIN_S
         return max(0.0, min(wait_s, left))
 
     def refusal_notice(self) -> str:
@@ -160,6 +167,20 @@ class OutageCharge:
             return "⏳ Automatic recovery stopped — the wait was cancelled."
         return (f"⏳ Automatic recovery gave up after {self.record.total_attempts} cycles — the provider is still "
                 f"unavailable (since {since}).")
+
+
+def _rebased(record: OutageRecord, now: float) -> OutageRecord:
+    """``record`` on the current clock: when its newest stamp is later than ``now`` (the clock was corrected
+    backwards since), the outage moves back by that much, keeping the time and attempts it had already spent. The
+    same object when nothing is in the future."""
+    ahead = max(stamp for stamp in (record.first_outage_at, record.last_attempt_at, record.closed_at)
+                if stamp is not None) - now
+    if ahead <= 0:
+        return record
+    # A record written on both sides of a correction already holds some stamps of the current clock: they stay.
+    return replace(record, first_outage_at=record.first_outage_at - ahead, deadline_at=record.deadline_at - ahead,
+                   last_attempt_at=None if record.last_attempt_at is None else min(record.last_attempt_at, now),
+                   closed_at=None if record.closed_at is None else min(record.closed_at, now))
 
 
 def _is_past_outage(record: OutageRecord, now: float) -> bool:
@@ -197,10 +218,13 @@ def charge(meta: Any, route: OutageRoute, *, total: int, now: Optional[float] = 
     now = _now() if now is None else now
     for _ in range(_CAS_TRIES):
         raw = _read(meta, route.key)
-        record = decode(raw, route)
+        stored = decode(raw, route)
+        record = None if stored is None else _rebased(stored, now)
         if record is not None and record.closed_reason in _GAVE_UP and now < _gave_up_until(record):
             # Gave up without the route ever answering: no boot refills it until the route recovers or a
             # whole budget window has passed since the give-up.
+            if record is not stored and not _write(meta, route.key, raw, record.encode(route)):
+                continue
             return OutageCharge("expired" if record.closed_reason == "expired" else "exhausted", record, route)
         if record is None or record.closed_reason is not None or _is_past_outage(record, now):
             record = OutageRecord(first_outage_at=now, deadline_at=now + OUTAGE_DEADLINE_S,
@@ -272,7 +296,8 @@ def close_spent(meta: Any, route: OutageRoute, *, now: Optional[float] = None) -
     now = _now() if now is None else now
     for _ in range(_CAS_TRIES):
         raw = _read(meta, route.key)
-        record = decode(raw, route)
+        stored = decode(raw, route)
+        record = None if stored is None else _rebased(stored, now)
         if (raw is None or record is None or record.closed_reason is not None
                 or (record.remaining_attempts > 0 and now < record.deadline_at) or _is_past_outage(record, now)):
             return None

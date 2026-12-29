@@ -163,6 +163,82 @@ def test_an_unreadable_or_foreign_record_is_replaced_not_trusted(store):
         assert _charge(meta, ROUTE, total=5, now=now).record.first_outage_at == now
 
 
+# ── a host clock that ran fast, then was corrected ───────────────────────────────
+
+FAST = 86400.0
+
+
+def test_a_give_up_stamped_by_a_fast_clock_refuses_for_one_window_after_the_correction(store):
+    for _ in range(2):
+        given_up = _charge(store().state_meta, total=1, now=T0 + FAST)
+    assert given_up.verdict == "exhausted"
+    # Corrected: the give-up still refuses (a clock step is no refill), and the bound it now has is saved, so the
+    # refusals of later boots do not push it further out.
+    for later in (0, 1, OUTAGE_DEADLINE_S / 2, OUTAGE_DEADLINE_S - 1):
+        refused = _charge(store().state_meta, total=1, now=T0 + later)
+        assert refused.verdict == "exhausted"
+        assert _stored(store())["closed_at"] == T0
+    reopened = _charge(store().state_meta, total=1, now=T0 + OUTAGE_DEADLINE_S)
+    assert reopened.allowed and reopened.record.first_outage_at == T0 + OUTAGE_DEADLINE_S
+
+
+def test_an_open_outage_stamped_by_a_fast_clock_keeps_its_spent_time_and_attempts(store):
+    _charge(store().state_meta, total=5, now=T0 + FAST)
+    waiting = _charge(store().state_meta, total=5, now=T0 + FAST + 600)
+    # The correction lands during the wait: the wait stays inside the window and the retry goes ahead.
+    assert waiting.capped_wait(10 * FAST, now=T0) <= OUTAGE_DEADLINE_S
+    assert budget.recheck(store().state_meta, waiting, now=T0) is None
+    # The next boot continues the same outage: ten minutes and two attempts were already spent.
+    third = _charge(store().state_meta, total=5, now=T0)
+    assert third.allowed and third.record.remaining_attempts == 2
+    assert third.record.deadline_at == T0 + OUTAGE_DEADLINE_S - 600
+    assert _charge(store().state_meta, total=5, now=T0 + OUTAGE_DEADLINE_S - 601).allowed
+    expired = _charge(store().state_meta, total=5, now=T0 + OUTAGE_DEADLINE_S - 600)
+    assert expired.verdict == "expired"
+
+
+def test_a_spent_outage_stamped_by_a_fast_clock_is_given_up_on_the_corrected_clock(store):
+    _charge(store().state_meta, total=1, now=T0 + FAST)
+    spent = budget.close_spent(store().state_meta, ROUTE, now=T0)
+    assert spent is not None and spent.verdict == "exhausted"
+    stored = _stored(store())
+    assert max(stored["first_outage_at"], stored["last_attempt_at"], stored["closed_at"]) == T0
+    assert _charge(store().state_meta, total=1, now=T0 + OUTAGE_DEADLINE_S - 1).verdict == "exhausted"
+    assert _charge(store().state_meta, total=1, now=T0 + OUTAGE_DEADLINE_S).allowed
+
+
+def test_an_outage_charged_on_both_sides_of_a_correction_keeps_its_attempts(store):
+    """Records written before stamps were rebased can hold a fast opening stamp and a corrected charge stamp."""
+    persistence = store()
+    _charge(persistence.state_meta, total=5, now=T0 + FAST)
+    mixed = _stored(persistence) | {"last_attempt_at": T0, "remaining_attempts": 3}
+    persistence.state_meta.set(ROUTE.key, json.dumps(mixed))
+    charged = _charge(store().state_meta, total=5, now=T0 + 60)
+    assert charged.allowed and charged.record.remaining_attempts == 2
+    assert charged.record.deadline_at == T0 + 60 + OUTAGE_DEADLINE_S
+
+
+def test_a_refusal_whose_corrected_stamp_loses_the_write_race_reads_the_winner(store):
+    meta = store().state_meta
+    for _ in range(2):
+        _charge(meta, total=1, now=T0 + FAST)
+
+    class _AnsweredFirst(_CountingMeta):
+        def replace(self, key, expected, value):
+            if self.reads == 1:
+                budget.close(self.inner, ROUTE, "recovered", now=T0)
+            return self.inner.replace(key, expected, value)
+
+    assert _charge(_AnsweredFirst(meta), total=1, now=T0).allowed
+
+
+def test_an_answer_after_the_correction_clears_a_fast_stamped_give_up_at_once(store):
+    for _ in range(2):
+        _charge(store().state_meta, total=1, now=T0 + FAST)
+    assert budget.close(store().state_meta, ROUTE, "recovered", now=T0)
+    assert _charge(store().state_meta, total=1, now=T0 + 1).allowed
+
+
 # ── the agent seam ───────────────────────────────────────────────────────────────
 
 
