@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -154,6 +155,105 @@ class TestParseResetSeconds:
         headers = {"x-ratelimit-reset-requests-1h": "0"}
         assert _parse_reset_seconds(headers) is None
 
+
+
+class TestCooldownAcrossClockSteps:
+    """A cooldown stamped while the host clock was fast must neither outlast its own window once the
+    clock is corrected, nor restart that window on every read."""
+
+    REAL = 1_800_000_000.0
+
+    @pytest.fixture
+    def wall(self, rate_guard_env, monkeypatch):
+        from agent import nous_rate_guard
+
+        clock = SimpleNamespace(now=self.REAL)
+        monkeypatch.setattr(nous_rate_guard.time, "time", lambda: clock.now)
+        return clock
+
+    @staticmethod
+    def _rewrite(path, **changes):
+        with open(path, encoding="utf-8-sig") as f:
+            state = {**json.load(f), **changes}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in state.items() if v is not None}, f)
+
+    @pytest.mark.parametrize("dropped", [(), ("recorded_at",), ("reset_seconds",)],
+                             ids=["full", "no-recorded-at", "no-reset-seconds"])
+    @pytest.mark.parametrize("anonymous", [False, True], ids=["named", "anonymous"])
+    def test_a_corrected_clock_leaves_one_window_that_then_ends(self, wall, anonymous, dropped):
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + 86400
+        plan = {} if anonymous else {"org_id": "org-1", "billing_url": "https://portal.test/billing"}
+        guard.record_nous_rate_limit(anonymous=anonymous, free_plan=plan, error_context={
+            "reset_at": wall.now + 300, "welcome_refusal": {"reason": "free_trial_used"}})
+        path = guard._state_path(anonymous=anonymous)
+        self._rewrite(path, **dict.fromkeys(dropped))
+
+        wall.now = self.REAL
+        assert guard.nous_rate_limit_remaining(anonymous=anonymous) == 300
+        wall.now = self.REAL + 299  # a later reader counts the same window down
+        cooldown = guard.active_nous_cooldown(anonymous=anonymous)
+        assert cooldown == guard.NousCooldown(self.REAL + 300, plan.get("org_id"), plan.get("billing_url"),
+                                              trial_used=anonymous)
+        if not anonymous:
+            agent = SimpleNamespace(api_key=make_jwt(account_tier="free", org_id="org-1"), model="m:free")
+            assert cooldown.free_plan_fields(agent) == {"free_plan_limit": plan, "failure_resets_at": self.REAL + 300}
+
+        wall.now = self.REAL + 301
+        assert guard.active_nous_cooldown(anonymous=anonymous) is None
+        assert not os.path.exists(path)
+
+    def test_a_cooldown_that_cannot_be_moved_is_dropped(self, wall, monkeypatch):
+        """Keeping it would answer "300 s left" on every read until the clock caught up."""
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+
+        def disk_full(*_args, **_kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(guard, "atomic_write_text", disk_full)
+        assert guard.active_nous_cooldown() is None
+        assert not os.path.exists(guard._state_path())
+
+    @pytest.mark.parametrize("elapsed,step_back", [(0, 0), (100, 0), (299, 0), (100, 50), (299, 299)])
+    def test_a_wait_within_its_window_is_left_alone(self, wall, elapsed, step_back):
+        from agent import nous_rate_guard as guard
+
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + elapsed - step_back
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            before = f.read()
+        assert guard.active_nous_cooldown().reset_at == self.REAL + 300
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert f.read() == before
+
+        wall.now = self.REAL + 300
+        assert guard.active_nous_cooldown() is None
+        assert not os.path.exists(guard._state_path())
+
+    def test_a_file_with_no_window_keeps_its_deadline(self, wall):
+        from agent import nous_rate_guard as guard
+
+        guard.record_nous_rate_limit()
+        self._rewrite(guard._state_path(), recorded_at=None, reset_seconds=None)
+        assert guard.nous_rate_limit_remaining() == 300
+        wall.now = self.REAL + 301
+        assert guard.nous_rate_limit_remaining() is None
+
+    def test_a_moved_cooldown_can_be_cleared(self, wall):
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+        assert guard.nous_rate_limit_remaining() == 300
+        guard.clear_nous_rate_limit()
+        assert guard.nous_rate_limit_remaining() is None
 
 
 class TestAuxiliaryClientIntegration:

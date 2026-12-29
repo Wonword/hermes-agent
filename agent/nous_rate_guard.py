@@ -156,27 +156,46 @@ def record_nous_rate_limit(
     if reset_at is None:
         reset_at = now + default_cooldown
 
-    state = {"reset_at": reset_at, "recorded_at": now, "reset_seconds": reset_at - now, **(free_plan or {})}
+    state = dict(free_plan or {})
     refusal = error_context.get("welcome_refusal") if isinstance(error_context, dict) else None
     if anonymous and isinstance(refusal, dict) and refusal.get("reason") == "free_trial_used":
         state["trial_used"] = True
+    if _save_window(state, now=now, reset_at=reset_at, anonymous=anonymous):
+        logger.info("Nous rate limit recorded: resets in %.0fs (at %.0f)", reset_at - now, reset_at)
+
+
+def _save_window(state: dict, *, now: float, reset_at: float, anonymous: bool) -> bool:
+    """Stamp the wait [now, reset_at] onto *state* and publish it; False when it could not be written."""
+    state.update(reset_at=reset_at, recorded_at=now, reset_seconds=reset_at - now)
     try:
         atomic_write_text(_state_path(anonymous=anonymous), json.dumps(state))
-        logger.info("Nous rate limit recorded: resets in %.0fs (at %.0f)", reset_at - now, reset_at)
-    except Exception as exc:
-        logger.debug("Failed to write Nous rate limit state: %s", exc)
+        return True
+    except Exception:
+        logger.debug("Failed to write Nous rate limit state", exc_info=True)
+        return False
 
 
 def active_nous_cooldown(*, anonymous: bool = False) -> Optional[NousCooldown]:
-    """Active cooldown; old files have no plan attribution and retain plain rate-limit recovery."""
+    """Active cooldown; old files have no plan attribution and retain plain rate-limit recovery.
+
+    More time left than the whole recorded wait means the clock was stepped back since. The wait then
+    restarts from now, on disk: a bound applied only here would start over on every read. If it cannot
+    be saved the cooldown is dropped; the next 429 records it again.
+    """
     path = _state_path(anonymous=anonymous)
     try:
         with open(path, encoding="utf-8-sig") as f:
             state = json.load(f)
         if not isinstance(state, dict):
             return None
-        remaining = state.get("reset_at", 0) - time.time()
-        if remaining > 0:
+        now = time.time()
+        reset_at = state.get("reset_at", 0)
+        window = (_safe_float(state.get("reset_seconds"), 0.0)
+                  or reset_at - _safe_float(state.get("recorded_at"), 0.0))
+        active = reset_at > now
+        if 0 < window < reset_at - now:
+            active = _save_window(state, now=now, reset_at=now + window, anonymous=anonymous)
+        if active:
             return NousCooldown(state["reset_at"], state.get("org_id"), state.get("billing_url"),
                                 state.get("trial_used") is True)
         with contextlib.suppress(OSError):
