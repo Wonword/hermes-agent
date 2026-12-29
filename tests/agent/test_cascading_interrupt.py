@@ -30,6 +30,7 @@ import httpx
 import pytest
 
 from agent import chat_completion_helpers as cch
+from tests.waiting import wait_until
 
 
 
@@ -95,15 +96,6 @@ def _make_anthropic_agent():
     return agent
 
 
-def _wait_for_mock_call(mock, timeout=3.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if mock.called:
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"{mock!r} was not called within {timeout}s")
-
-
 def test_anthropic_non_streaming_stale_aborts_request_client_not_shared():
     """Stale non-streaming Anthropic call: the poll thread aborts the
     request-local client's socket; the shared client is never closed/rebuilt,
@@ -117,17 +109,25 @@ def test_anthropic_non_streaming_stale_aborts_request_client_not_shared():
     agent._abort_request_anthropic_client = MagicMock()
     agent._close_request_anthropic_client = MagicMock()
 
+    surfaced = threading.Event()
+
     def _create(_api_kwargs, *, client):
         assert client is request_client
-        # Outlive the 0.05s stale timeout AND the worker join (2.0s) so the
-        # stale detector surfaces its TimeoutError.
-        time.sleep(2.5)
+        # Stay blocked until the stale detector has surfaced its TimeoutError, however
+        # late the poll thread wakes from its bounded worker join. An unbounded join
+        # gets a normal response here once the wait gives up, and so no TimeoutError.
+        surfaced.wait(10.0)
         return object()
 
     agent._anthropic_messages_create = MagicMock(side_effect=_create)
 
-    with pytest.raises(TimeoutError):
-        cch.interruptible_api_call(agent, {"model": "x", "messages": []})
+    try:
+        with pytest.raises(TimeoutError):
+            cch.interruptible_api_call(agent, {"model": "x", "messages": []})
+        # The worker still owns its client: only its own thread may close it.
+        agent._close_request_anthropic_client.assert_not_called()
+    finally:
+        surfaced.set()
 
     # Shared client untouched from the poll thread.
     agent._anthropic_client.close.assert_not_called()
@@ -137,6 +137,6 @@ def test_anthropic_non_streaming_stale_aborts_request_client_not_shared():
         request_client, reason="stale_call_kill"
     )
     # Worker unblocks and closes its own request client from its own thread.
-    _wait_for_mock_call(agent._close_request_anthropic_client)
+    wait_until(lambda: agent._close_request_anthropic_client.called, what="worker closed its request client")
 
 

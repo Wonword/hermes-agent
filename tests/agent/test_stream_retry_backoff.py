@@ -1,6 +1,4 @@
 """Stream-level reconnects back off exponentially and stay interruptible (#60029)."""
-import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -68,13 +66,22 @@ def test_rejected_certificate_is_not_reconnected():
 
 @pytest.mark.real_retry_backoff
 @pytest.mark.parametrize("stop", ["interrupt", "request_cancelled"])
-def test_backoff_wait_returns_immediately_on_interrupt(stop):
-    """/stop and a cancelled request (a failed monitor aborts it) both end the backoff."""
+def test_backoff_wait_returns_immediately_on_interrupt(stop, fake_clock, monkeypatch):
+    """/stop and a cancelled request (a failed monitor aborts it) both end the backoff.
+
+    The stop lands 0.2s into a 4s backoff, on the clock the backoff itself sleeps on."""
     agent = _agent()
     call = _bare_call(agent)
     fire = ((lambda: setattr(agent, "_interrupt_requested", True)) if stop == "interrupt"
             else (lambda: call._request_cancelled.__setitem__("value", True)))
-    threading.Timer(0.2, fire).start()
-    start = time.monotonic()
+    clock = fake_clock.install(cch)
+    start, advance = clock.now, clock.sleep
+
+    def sleep(seconds):
+        advance(seconds)
+        if clock.now - start >= 0.2:
+            fire()
+
+    monkeypatch.setattr(clock, "sleep", sleep)
     call._retry_after_drop(httpx.ConnectError("x"), 5, 10, mid_tool_call=False, reason="t")
-    assert time.monotonic() - start < 1.0
+    assert 0.2 <= clock.now - start < 0.5

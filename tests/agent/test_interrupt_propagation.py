@@ -5,10 +5,14 @@ running, main thread calls parent.interrupt(), child should stop.
 """
 
 import threading
-import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
+from agent import chat_completion_helpers as cch
+from tests._fixtures.fake_clock import FakeClock
 from tools.context import get_interrupt_reason, set_interrupt, is_interrupted
 
 
@@ -135,7 +139,10 @@ class TestInterruptPropagationToChild(unittest.TestCase):
         assert is_interrupted() is False
 
     def test_interrupt_during_child_api_call_detected(self):
-        """Interrupt set during _interruptible_api_call is detected within 0.5s."""
+        """Interrupt set during _interruptible_api_call is detected within 0.5s.
+
+        The poll loop's waits pass on a virtual clock, so the bound measures how often the
+        loop looks at the flag and not how promptly the host schedules this process."""
         child = self._make_bare_agent()
         child.api_mode = "chat_completions"
         child.log_prefix = ""
@@ -143,31 +150,57 @@ class TestInterruptPropagationToChild(unittest.TestCase):
 
         # Mock a slow API call
         mock_client = MagicMock()
+        in_call, answered = threading.Event(), threading.Event()
         def slow_api_call(**kwargs):
-            time.sleep(5)  # Would take 5s normally
+            in_call.set()
+            answered.wait(10)  # answers after 5 virtual seconds (see PolledWorker)
             return MagicMock()
         mock_client.chat.completions.create = slow_api_call
         mock_client.close = MagicMock()
         child.client = mock_client
 
-        # Set interrupt after 0.2s from another thread
-        def set_interrupt_later():
-            time.sleep(0.2)
-            child.interrupt("stop!")
-        t = threading.Thread(target=set_interrupt_later, daemon=True)
-        t.start()
+        with pytest.MonkeyPatch.context() as mp:
+            clock = FakeClock(mp)
+            clock.freeze("2026-01-01T00:00:00+00:00")
+            clock.install(cch)
+            start = clock.monotonic_now
+            workers = []
 
-        start = time.monotonic()
-        try:
-            child._interruptible_api_call({"model": "test", "messages": []})
-            self.fail("Should have raised InterruptedError")
-        except InterruptedError:
-            elapsed = time.monotonic() - start
-            # Should detect within ~0.5s (0.2s delay + 0.3s poll interval)
-            assert elapsed < 1.0, f"Took {elapsed:.2f}s to detect interrupt (expected < 1.0s)"
-        finally:
-            t.join(timeout=2)
-            set_interrupt(False)
+            class PolledWorker(threading.Thread):
+                """The real request worker; only the caller's timed join is virtual."""
+
+                def start(self):
+                    workers.append(self)
+                    super().start()
+
+                def join(self, timeout=None):
+                    assert in_call.wait(10), "the API call never started"
+                    clock.advance(timeout)
+                    elapsed = clock.monotonic_now - start
+                    if elapsed >= 0.2 and not child._interrupt_requested:
+                        # Set interrupt after 0.2s from another thread
+                        t = threading.Thread(target=child.interrupt, args=("stop!",), daemon=True)
+                        t.start()
+                        t.join(10)
+                    if elapsed >= 5:  # Would take 5s normally
+                        answered.set()
+                        super().join(10)
+
+            names = {name: getattr(threading, name) for name in threading.__all__}
+            mp.setattr(cch, "threading", SimpleNamespace(**{**names, "Thread": PolledWorker}))
+            try:
+                child._interruptible_api_call({"model": "test", "messages": []})
+                self.fail("Should have raised InterruptedError")
+            except InterruptedError:
+                elapsed = clock.monotonic_now - start
+                # Should detect within ~0.5s (0.2s delay + 0.3s poll interval)
+                assert elapsed <= 0.5, f"Took {elapsed:.2f}s to detect interrupt (expected <= 0.5s)"
+                assert not answered.is_set(), "the call was waited out, not interrupted"
+            finally:
+                answered.set()
+                for worker in workers:
+                    threading.Thread.join(worker, 10)
+                set_interrupt(False)
 
 
 class TestPerThreadInterruptIsolation(unittest.TestCase):
@@ -187,22 +220,23 @@ class TestPerThreadInterruptIsolation(unittest.TestCase):
     def test_interrupt_only_affects_target_thread(self):
         """set_interrupt(True, tid) only makes is_interrupted() True on that thread."""
         results = {}
-        barrier = threading.Barrier(2)
+        registered = threading.Barrier(3)  # both agents and this test
+        delivered = threading.Event()
 
         def thread_a():
             """Agent A's execution thread — will be interrupted."""
             tid = threading.current_thread().ident
             results["a_tid"] = tid
-            barrier.wait(timeout=5)  # sync with thread B
-            time.sleep(0.2)  # let the interrupt arrive
+            registered.wait(timeout=10)
+            assert delivered.wait(10)  # the interrupt has arrived
             results["a_interrupted"] = is_interrupted()
 
         def thread_b():
             """Agent B's execution thread — should NOT be affected."""
             tid = threading.current_thread().ident
             results["b_tid"] = tid
-            barrier.wait(timeout=5)  # sync with thread A
-            time.sleep(0.2)
+            registered.wait(timeout=10)
+            assert delivered.wait(10)
             results["b_interrupted"] = is_interrupted()
 
         ta = threading.Thread(target=thread_a)
@@ -210,16 +244,16 @@ class TestPerThreadInterruptIsolation(unittest.TestCase):
         ta.start()
         tb.start()
 
-        # Wait for both threads to register their TIDs
-        time.sleep(0.05)
-        while "a_tid" not in results or "b_tid" not in results:
-            time.sleep(0.01)
+        # Both threads have registered their TIDs and stay alive until delivery
+        registered.wait(timeout=10)
 
         # Interrupt ONLY thread A (simulates gateway interrupting agent A)
         set_interrupt(True, results["a_tid"])
+        delivered.set()
 
-        ta.join(timeout=3)
-        tb.join(timeout=3)
+        ta.join(timeout=10)
+        tb.join(timeout=10)
+        set_interrupt(False, results["a_tid"])
 
         assert results["a_interrupted"] is True, "Thread A should see the interrupt"
         assert results["b_interrupted"] is False, "Thread B must NOT see thread A's interrupt"

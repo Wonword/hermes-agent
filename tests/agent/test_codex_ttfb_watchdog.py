@@ -20,6 +20,7 @@ Raw SSE comments are outside this layer.
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -27,6 +28,93 @@ from types import SimpleNamespace
 import pytest
 
 # Stub optional heavy imports so run_agent imports cleanly in isolation.
+
+
+class _LockstepClock:
+    """Virtual time for a poll loop and its one real worker thread; only one of them runs at a time.
+
+    Time moves only inside the poll loop's ``join(timeout)``: to the worker's wake-up, or to the
+    join deadline when that comes first. A late host wake-up therefore cannot reorder the two."""
+
+    HANG = 10.0  # real seconds; only a deadlocked test waits this long
+
+    def __init__(self, fake):
+        self._fake, self._cond = fake, threading.Condition()
+        self._wake, self._running, self._closed = None, False, False
+        clock = self
+
+        class Worker(threading.Thread):
+            finished = False
+
+            def start(self):
+                clock._running = True
+                super().start()
+                clock._until_parked()
+
+            def run(self):
+                try:
+                    super().run()
+                finally:
+                    with clock._cond:
+                        clock._running, clock._wake, self.finished = False, None, True
+                        clock._cond.notify_all()
+
+            def is_alive(self):
+                return not self.finished
+
+            def join(self, timeout=None):
+                deadline = None if timeout is None else clock.now + timeout
+                while not self.finished:
+                    assert clock._wake is not None, "worker neither running nor parked"
+                    if deadline is not None and clock._wake > deadline:
+                        clock._advance_to(deadline)
+                        return
+                    clock._advance_to(clock._wake)
+                    with clock._cond:
+                        clock._wake, clock._running = None, True
+                        clock._cond.notify_all()
+                    clock._until_parked()
+
+        names = {name: getattr(threading, name) for name in threading.__all__}
+        self.threading = SimpleNamespace(**{**names, "Thread": Worker})
+
+    @property
+    def now(self):
+        return self._fake.monotonic_now
+
+    def _advance_to(self, when):
+        self._fake.advance(max(0.0, when - self.now))
+
+    def _until_parked(self):
+        with self._cond:
+            assert self._cond.wait_for(lambda: not self._running, self.HANG), "worker blocked off the clock"
+
+    def sleep(self, seconds):
+        """Worker side: park for ``seconds`` of virtual time."""
+        with self._cond:
+            self._wake, self._running = self.now + seconds, False
+            self._cond.notify_all()
+            assert self._cond.wait_for(lambda: self._running or self._closed, self.HANG), "poll loop never advanced"
+            if self._closed:
+                raise ConnectionError("test over")
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+@pytest.fixture
+def lockstep(fake_clock, monkeypatch):
+    """Run ``interruptible_api_call`` and its Codex worker on one virtual clock."""
+    from agent import chat_completion_helpers as h, codex_runtime
+
+    fake_clock.freeze("2026-01-01T00:00:00+00:00")
+    fake_clock.install(h, codex_runtime)
+    clock = _LockstepClock(fake_clock)
+    monkeypatch.setattr(h, "threading", clock.threading)
+    yield clock
+    clock.close()
 
 
 def _make_codex_agent(
@@ -341,7 +429,7 @@ def test_lifecycle_event_does_not_restart_first_progress_deadline():
     assert deadline == ("first progress", 50.0)
 
 
-def test_large_codex_lifecycle_only_stream_hits_attempt_progress_budget(tmp_path, monkeypatch):
+def test_large_codex_lifecycle_only_stream_hits_attempt_progress_budget(tmp_path, monkeypatch, lockstep):
     """Lifecycle events may change phase diagnostics, but cannot buy another full grace period."""
     from agent import chat_completion_helpers as h
 
@@ -350,18 +438,19 @@ def test_large_codex_lifecycle_only_stream_hits_attempt_progress_budget(tmp_path
     closes = []
 
     def stream_attempt():
-        time.sleep(0.7)
+        lockstep.sleep(0.7)
         yield SimpleNamespace(type="response.created")
         while getattr(agent, "_active_codex_stream_request_token", None) is not None:
-            time.sleep(0.02)
+            lockstep.sleep(0.02)
         raise ConnectionError("retired lifecycle-only stream")
 
     _install_codex_event_stream(agent, monkeypatch, stream_attempt, closes)
-    started = time.monotonic()
+    started = lockstep.now
     with pytest.raises(TimeoutError, match="no substantive model progress"):
         h.interruptible_api_call(agent, {"model": "gpt-5.6-sol", "input": "x" * 40_004})
 
-    assert time.monotonic() - started < 1.5
+    # The first 0.3s poll past the 0.9s budget; a budget restarted at 0.7s would last until 1.6s.
+    assert 0.9 <= lockstep.now - started < 1.5
     assert "codex_progress_kill" in closes
 
 
@@ -369,7 +458,7 @@ def test_large_codex_lifecycle_only_stream_hits_attempt_progress_budget(tmp_path
     "mode", ["initial_gap", "stall", "retry_gap", "retry_no_event"]
 )
 def test_event_stale_phase_is_scoped_to_physical_stream_attempt(
-    tmp_path, monkeypatch, mode
+    tmp_path, monkeypatch, mode, lockstep
 ):
     """Retry lifecycle resets phase without hiding a zero-event reconnect hang."""
     from agent import chat_completion_helpers as h
@@ -388,7 +477,7 @@ def test_event_stale_phase_is_scoped_to_physical_stream_attempt(
         if mode == "initial_gap":
             yield SimpleNamespace(type="response.created")
             yield SimpleNamespace(type="response.in_progress")
-            time.sleep(3.0)
+            lockstep.sleep(3.0)
             yield SimpleNamespace(type="response.reasoning_text.delta", delta="working")
             yield SimpleNamespace(type="response.output_text.delta", delta="done")
             yield SimpleNamespace(
@@ -398,12 +487,12 @@ def test_event_stale_phase_is_scoped_to_physical_stream_attempt(
             return
         if mode == "retry_no_event" and attempts["count"] == 2:
             while getattr(agent, "_active_codex_stream_request_token", None) is not None:
-                time.sleep(0.02)
+                lockstep.sleep(0.02)
             raise RuntimeError("retired zero-event retry")
         if mode == "retry_gap" and attempts["count"] == 2:
             yield SimpleNamespace(type="response.created")
             yield SimpleNamespace(type="response.in_progress")
-            time.sleep(3.0)
+            lockstep.sleep(3.0)
             yield SimpleNamespace(type="response.reasoning_text.delta", delta="retry step")
             yield SimpleNamespace(type="response.output_text.delta", delta="done")
             yield SimpleNamespace(
@@ -418,7 +507,7 @@ def test_event_stale_phase_is_scoped_to_physical_stream_attempt(
         if mode in {"retry_gap", "retry_no_event"}:
             raise ConnectionError("retry physical stream")
         while getattr(agent, "_active_codex_stream_request_token", None) is not None:
-            time.sleep(0.02)
+            lockstep.sleep(0.02)
         raise ConnectionError("retired stalled stream")
 
     _install_codex_event_stream(agent, monkeypatch, stream_attempt, closes)

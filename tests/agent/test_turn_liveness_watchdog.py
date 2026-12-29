@@ -27,9 +27,13 @@ being surfaced continues running and its lease keeps renewing.
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import logging
+import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -194,6 +198,59 @@ def watchdog_config(monkeypatch):
     )
     return monkeypatch
 
+class _ManualScheduler:
+    """Stands in for ``agent.periodic_scheduler.schedule``: time and callbacks move only in ``run_for``.
+
+    Callbacks run on the calling thread in (due, scheduling) order and, as in production, are due
+    again one interval after they return unless they returned ``False`` or were cancelled."""
+
+    def __init__(self, fake_clock):
+        self._clock = fake_clock
+        self._due = []
+        self._order = itertools.count()
+
+    def _queue(self, handle):
+        heapq.heappush(self._due, (self._clock.monotonic_now + handle.interval, next(self._order), handle))
+
+    def schedule(self, fn, interval):
+        handle = SimpleNamespace(fn=fn, interval=interval, cancelled=False)
+        handle.cancel = lambda wait=None: setattr(handle, "cancelled", True)
+        self._queue(handle)
+        return handle
+
+    def _advance_to(self, when):
+        self._clock.advance(max(0.0, when - self._clock.monotonic_now))
+
+    def run_for(self, seconds):
+        end = self._clock.monotonic_now + seconds
+        while self._due and self._due[0][0] <= end:
+            due, _, handle = heapq.heappop(self._due)
+            if handle.cancelled:
+                continue
+            self._advance_to(due)
+            if handle.fn() is not False and not handle.cancelled:
+                self._queue(handle)
+        self._advance_to(end)
+
+    def start_run_for(self, seconds):
+        """``run_for`` on its own thread, for a callback the turn has to unblock."""
+        thread = threading.Thread(target=self.run_for, args=(seconds,), daemon=True)
+        thread.start()
+        return thread
+
+@pytest.fixture
+def turn_scheduler(fake_clock, monkeypatch, watchdog_config):
+    """Run the turn's lease refresher and watchdog, and this module's ``time``, on virtual time."""
+    from agent import activity_tracking, periodic_scheduler, session_activity, turn_facade_lease, turn_liveness
+
+    fake_clock.freeze("2026-01-01T00:00:00+00:00")
+    fake_clock.install(
+        activity_tracking, session_activity, turn_facade_lease, turn_liveness, sys.modules[__name__]
+    )
+    scheduler = _ManualScheduler(fake_clock)
+    monkeypatch.setattr(periodic_scheduler, "schedule", scheduler.schedule)
+    return scheduler
+
 def _run_turn(agent, inner_loop, monkeypatch):
     """Drive AIAgent.run_conversation with a fake inner conversation loop."""
     from agent import conversation_loop as loop_module
@@ -249,7 +306,7 @@ def test_watchdog_force_aborts_silently_stalled_turn(watchdog_config, monkeypatc
     assert db.events[-1][1] == "stalled-session"
 
 def test_watchdog_does_not_fire_while_turn_still_making_progress(
-    watchdog_config, monkeypatch, caplog
+    turn_scheduler, monkeypatch, caplog
 ):
     """A turn that keeps touching the activity clock (API waits, stream
     tokens, tool heartbeats, tool completions) is never force-aborted, and
@@ -264,7 +321,7 @@ def test_watchdog_does_not_fire_while_turn_still_making_progress(
         # Keep making progress well past the 0.3s idle bound.
         while time.time() - t_start < 0.6:
             _agent._touch_activity("test tick")
-            time.sleep(0.02)
+            turn_scheduler.run_for(0.02)
         return {
             "final_response": "done",
             "messages": history,
@@ -338,7 +395,7 @@ def test_watchdog_stops_lease_renewal_when_interrupt_cannot_unwind_wedge(
     assert [e[0] for e in db.events][-1] == "release"
 
 def test_watchdog_declines_abort_when_activity_resumes_during_warning(
-    watchdog_config, monkeypatch, caplog
+    turn_scheduler, monkeypatch, caplog
 ):
     """#95663 review race: the watchdog sampled a stale activity clock, then
     the turn resumed while the stall was being logged/emitted — before the
@@ -353,18 +410,23 @@ def test_watchdog_declines_abort_when_activity_resumes_during_warning(
     touched_event = threading.Event()
     t_start = time.time()
     interrupt_seen = {}
+    renewals = {}
 
     def stalled_then_resumed_loop(_agent, _message, _system, history, *_a, **_k):
         # Stall (zero activity) until the watchdog surfaces the stall. The
         # warning delivery itself is what unblocks the wedge: the turn
         # resumes DURING the warning window, before the commit point.
+        timers = turn_scheduler.start_run_for(0.4)
         assert resume_event.wait(10.0)
         _agent._touch_activity("turn resumed")
         touched_event.set()
+        timers.join(10.0)
+        assert not timers.is_alive(), "watchdog tick never finished"
         # Keep the turn alive a while so lease renewal is observable.
+        renewals["before_resume"] = len(db.refresh_times)
         while time.time() - t_start < 0.8:
             _agent._touch_activity("still alive")
-            time.sleep(0.02)
+            turn_scheduler.run_for(0.02)
         # Capture DURING the turn — the wrapper's finally clears any
         # interrupt after the loop returns, so post-run assertions on the
         # agent's interrupt state cannot prove the abort never happened.
@@ -420,7 +482,7 @@ def test_watchdog_declines_abort_when_activity_resumes_during_warning(
         for record in caplog.records
     ), "pre-commit surface published the definitive abort outcome"
     # …and the lease kept renewing through the resumed turn.
-    assert len(db.refresh_times) >= 1
+    assert len(db.refresh_times) > renewals["before_resume"]
     assert db.events[-1][0] == "release"
 
 def test_watchdog_declines_abort_when_activity_resumes_after_revalidation(
@@ -517,7 +579,7 @@ def test_watchdog_declines_abort_when_activity_resumes_after_revalidation(
     assert db.events[-1][0] == "release"
 
 def test_watchdog_declines_abort_when_activity_resumes_inside_interrupt_publication(
-    watchdog_config, monkeypatch, caplog
+    turn_scheduler, monkeypatch, caplog
 ):
     """#95663 round-4 review race: the generation claim must survive every
     blocking boundary inside ``interrupt()`` — including the compression
@@ -539,15 +601,20 @@ def test_watchdog_declines_abort_when_activity_resumes_inside_interrupt_publicat
     agent._active_compression_commit_fence = fence
     t_start = time.time()
     published = {"requested": False, "hard_event": False, "tool_signal": False}
+    renewals = {}
 
     def stalled_then_resumed_loop(_agent, _message, _system, history, *_a, **_k):
         # Stall (zero activity) until the watchdog's abort attempt is parked
         # inside the compression fence — i.e. AFTER interrupt() passed its
         # internal generation comparison. Then resume with real progress
         # while the hammer is mid-flight.
+        timers = turn_scheduler.start_run_for(0.4)
         assert fence.entered.wait(10.0), "interrupt never reached the fence"
         _agent._touch_activity("resumed inside interrupt publication window")
         fence.release.set()
+        timers.join(10.0)
+        assert not timers.is_alive(), "watchdog tick never finished"
+        renewals["before_resume"] = len(db.refresh_times)
         # Keep the turn making REAL progress while observing whether the
         # parked interrupt published anything. Continuous activity also
         # guarantees no NEW legitimate watchdog decision can fire, so any
@@ -557,7 +624,7 @@ def test_watchdog_declines_abort_when_activity_resumes_inside_interrupt_publicat
             _agent._touch_activity("still alive")
             if _agent._interrupt_requested or _agent._hard_interrupt_requested.is_set():
                 break
-            time.sleep(0.02)
+            turn_scheduler.run_for(0.02)
         published["requested"] = _agent._interrupt_requested
         published["hard_event"] = _agent._hard_interrupt_requested.is_set()
         published["tool_signal"] = _agent._interrupt_thread_signal_pending
@@ -597,7 +664,7 @@ def test_watchdog_declines_abort_when_activity_resumes_inside_interrupt_publicat
         for record in caplog.records
     )
     # …and the lease kept renewing through the resumed turn.
-    assert len(db.refresh_times) >= 1
+    assert len(db.refresh_times) > renewals["before_resume"]
     assert db.events[-1][0] == "release"
 
 def test_watchdog_declines_abort_when_interrupt_publish_raises(
